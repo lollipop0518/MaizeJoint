@@ -1,0 +1,73 @@
+project:
+  name: MaizeJoint
+  version: "1.1.1"
+
+paths:
+  gatk: gatk
+  bcftools: bcftools
+  samtools: samtools
+  bgzip: bgzip
+  tabix: tabix
+
+input:
+  chromosomes: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+  index_suffix: .tbi
+  expected_ploidy: 2
+
+resources:
+  minimum_free_gib: 500
+  minimum_free_fraction_of_input: 0.55
+  abort_below_free_gib_during_run: 150
+  max_open_files: 65536
+sharding:
+  window_size_bp: 20000000
+  stop_scheduling_after_failure: true
+  archive_incomplete_on_retry: true
+
+validation:
+  test_bgzip_stream: true
+  test_tabix_index: true
+  gatk_validate_variants: false
+  gatk_validation_exclusions: [ALLELES]
+
+workflow:
+  overwrite: false
+  create_md5: true
+  keep_normalized_vcf: true
+  keep_masked_vcf: false
+  include_non_variant_sites: false
+
+site_filters:
+  enabled: true
+  snp:
+    QUAL_min: 30.0
+    QD_min: 2.0
+    FS_max: 60.0
+    SOR_max: 3.0
+    MQ_min: 40.0
+    MQRankSum_min: -12.5
+    ReadPosRankSum_min: -8.0
+  indel:
+    QUAL_min: 30.0
+    QD_min: 2.0
+    FS_max: 200.0
+    SOR_max: 10.0
+    ReadPosRankSum_min: -20.0
+
+genotype_filters:
+  minimum_GQ: 20
+  minimum_DP: 3
+
+analysis_profiles:
+  gwas:
+    enabled: true
+    variant_type: snps
+    biallelic_only: true
+    minimum_MAF: 0.05
+    maximum_missing_fraction: 0.08
+  haplotype_ld:
+    enabled: true
+    variant_type: snps
+    biallelic_only: true
+    minimum_MAF: 0.01
+    maximum_missing_fraction: 0.20
