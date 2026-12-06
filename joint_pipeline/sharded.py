@@ -106,16 +106,26 @@ def _run_parallel(
     items: list[T],
     workers: int,
     function: Callable[[T], None],
+    *,
+    heap_gib: int | None = None,
 ) -> None:
     if not items:
         ctx.runner.log(f"{label}: no selected work")
         return
+    required_heap = int(
+        heap_gib
+        if heap_gib is not None
+        else ctx.cfg["resources"]["utility_java_heap_gib"]
+    )
+
     def guarded(item):
         # Recheck at each dispatch because other workloads can start mid-run.
         _, free = capacity()
-        heap = ctx.cfg["resources"]["utility_java_heap_gib"]
-        if free < (heap + 2) * GIB:
-            raise RuntimeError(f"Memory pressure before {label}: {free / GIB:.1f} GiB available; resume after freeing memory")
+        if free < (required_heap + 2) * GIB:
+            raise RuntimeError(
+                f"Memory pressure before {label}: {free / GIB:.1f} GiB available "
+                f"(need >= {required_heap + 2} GiB); resume after freeing memory"
+            )
         function(item)
 
     workers = min(workers, len(items))
@@ -167,9 +177,25 @@ def import_shards(ctx, chromosomes: list[str]) -> None:
     ctx.require_done("preflight")
     ctx.require_done("validate")
     ctx.require_done("prepare-shards")
-    require_working_space(ctx, "parallel GenomicsDBImport")
     shards = load_shards(ctx, chromosomes)
+    if not shards:
+        ctx.runner.log("IMPORT_SHARDS: no selected work")
+        return
+    pending = [
+        shard
+        for shard in shards
+        if not ctx.is_done("import", [ctx.db_dir / "shards" / shard.shard_id], shard.shard_id)
+    ]
+    if not pending:
+        ctx.runner.log(f"SKIP import ({len(shards)} shard(s) already done)")
+        return
+    if len(pending) < len(shards):
+        ctx.runner.log(
+            f"IMPORT_SHARDS: skipping {len(shards) - len(pending)} completed shard(s)"
+        )
+    require_working_space(ctx, "parallel GenomicsDBImport")
     resources = ctx.cfg["resources"]
+    heap_gib = int(resources["genomicsdb_java_heap_gib"])
 
     def one(shard: Shard) -> None:
         workspace = ctx.db_dir / "shards" / shard.shard_id
@@ -210,9 +236,10 @@ def import_shards(ctx, chromosomes: list[str]) -> None:
     _run_parallel(
         ctx,
         "IMPORT_SHARDS",
-        shards,
+        pending,
         int(ctx.cfg["sharding"]["max_parallel_imports"]),
         one,
+        heap_gib=heap_gib,
     )
 
 
@@ -220,9 +247,34 @@ def genotype_shards(ctx, chromosomes: list[str]) -> None:
     from .pipeline import java_options, require_working_space
 
     ctx.require_done("prepare-shards")
-    require_working_space(ctx, "parallel GenotypeGVCFs")
     shards = load_shards(ctx, chromosomes)
+    if not shards:
+        ctx.runner.log("GENOTYPE_SHARDS: no selected work")
+        return
+    for shard in shards:
+        ctx.require_done("import", shard.shard_id)
+    pending = [
+        shard
+        for shard in shards
+        if not ctx.is_done(
+            "genotype",
+            [
+                ctx.vcf_dir / "shards" / f"{shard.shard_id}.raw.vcf.gz",
+                ctx.vcf_dir / "shards" / f"{shard.shard_id}.raw.vcf.gz.tbi",
+            ],
+            shard.shard_id,
+        )
+    ]
+    if not pending:
+        ctx.runner.log(f"SKIP genotype ({len(shards)} shard(s) already done)")
+        return
+    if len(pending) < len(shards):
+        ctx.runner.log(
+            f"GENOTYPE_SHARDS: skipping {len(shards) - len(pending)} completed shard(s)"
+        )
+    require_working_space(ctx, "parallel GenotypeGVCFs")
     resources = ctx.cfg["resources"]
+    heap_gib = int(resources["genotype_java_heap_gib"])
     include_non_variant = bool(
         ctx.cfg["workflow"].get("include_non_variant_sites", False)
     )
@@ -287,9 +339,10 @@ def genotype_shards(ctx, chromosomes: list[str]) -> None:
     _run_parallel(
         ctx,
         "GENOTYPE_SHARDS",
-        shards,
+        pending,
         int(ctx.cfg["sharding"]["max_parallel_genotypes"]),
         one,
+        heap_gib=heap_gib,
     )
 
 
@@ -297,12 +350,40 @@ def gather_chromosomes(ctx, chromosomes: list[str]) -> None:
     from .pipeline import java_options, require_working_space
 
     ctx.require_done("prepare-shards")
-    require_working_space(ctx, "chromosome shard gathering")
+    if not chromosomes:
+        ctx.runner.log("GATHER_CHROMOSOMES: no selected work")
+        return
     all_shards = load_shards(ctx, ctx.chromosomes, respect_selection=False)
     by_chromosome = {
         chromosome: [s for s in all_shards if s.chromosome == chromosome]
         for chromosome in chromosomes
     }
+    for chromosome in chromosomes:
+        for shard in by_chromosome[chromosome]:
+            ctx.require_done("genotype", shard.shard_id)
+    pending = [
+        chromosome
+        for chromosome in chromosomes
+        if not ctx.is_done(
+            "gather-chromosomes",
+            [
+                ctx.vcf_dir / f"{chromosome_label(chromosome)}.raw.vcf.gz",
+                ctx.vcf_dir / f"{chromosome_label(chromosome)}.raw.vcf.gz.tbi",
+            ],
+            chromosome,
+        )
+    ]
+    if not pending:
+        ctx.runner.log(
+            f"SKIP gather-chromosomes ({len(chromosomes)} chromosome(s) already done)"
+        )
+        return
+    if len(pending) < len(chromosomes):
+        ctx.runner.log(
+            f"GATHER_CHROMOSOMES: skipping {len(chromosomes) - len(pending)} completed chromosome(s)"
+        )
+    require_working_space(ctx, "chromosome shard gathering")
+    heap_gib = int(ctx.cfg["resources"]["utility_java_heap_gib"])
 
     def one(chromosome: str) -> None:
         shards = by_chromosome[chromosome]
@@ -363,7 +444,8 @@ def gather_chromosomes(ctx, chromosomes: list[str]) -> None:
     _run_parallel(
         ctx,
         "GATHER_CHROMOSOMES",
-        list(chromosomes),
+        pending,
         int(ctx.cfg["sharding"]["max_parallel_gathers"]),
         one,
+        heap_gib=heap_gib,
     )

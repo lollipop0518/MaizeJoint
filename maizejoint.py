@@ -40,6 +40,15 @@ def parser():
     return p
 
 
+def compute_run_identity(settings_hash, signature, root, reference_version, contigs):
+    source = Path(__file__).resolve()
+    code = hashlib.sha256()
+    for module in [source, *sorted((source.parent / "joint_pipeline").glob("*.py"))]:
+        code.update(module.read_bytes())
+    identity = [settings_hash, signature, code.hexdigest(), str(root), reference_version, contigs]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 def execute(args):
     cfg, settings_hash = load_config(args.config)
     fasta, folder, root = [p.expanduser().resolve() for p in (args.reference, args.gvcf_dir, args.output_dir)]
@@ -83,27 +92,32 @@ def execute(args):
             cfg["paths"][tool] = exe
         else:
             problems.append(f"Missing executable: {cfg['paths'][tool]}")
+    validate_config(cfg)
+    digest = compute_run_identity(settings_hash, signature, root, args.reference_version, contigs)
+    dest = root / run
+    stamp = dest / ".run-identity"
+    resuming = (
+        stamp.is_file()
+        and stamp.read_text(encoding="utf-8") == digest
+        and (dest / ".state" / "preflight.done.json").is_file()
+    )
     ancestor = root
     while not ancestor.exists():
         ancestor = ancestor.parent
     free = shutil.disk_usage(ancestor).free / GIB
-    needed = max(cfg["resources"]["minimum_free_gib"], size/GIB * cfg["resources"]["minimum_free_fraction_of_input"],
-                 cfg["resources"]["abort_below_free_gib_during_run"])
-    print(f"Disk: {free:.1f} GiB free, {needed:.1f} GiB required")
+    if resuming:
+        needed = float(cfg["resources"]["abort_below_free_gib_during_run"])
+        print(f"Disk: {free:.1f} GiB free, {needed:.1f} GiB required (resume floor)")
+    else:
+        needed = max(cfg["resources"]["minimum_free_gib"], size/GIB * cfg["resources"]["minimum_free_fraction_of_input"],
+                     cfg["resources"]["abort_below_free_gib_during_run"])
+        print(f"Disk: {free:.1f} GiB free, {needed:.1f} GiB required")
     if free < needed:
         problems.append("Insufficient output disk space")
-    validate_config(cfg)
     if problems:
         raise ConfigError("\n".join(problems))
     if args.dry_run:
         return
-    source = Path(__file__).resolve()
-    code = hashlib.sha256()
-    for module in [source, *sorted((source.parent / "joint_pipeline").glob("*.py"))]:
-        code.update(module.read_bytes())
-    identity = [settings_hash, signature, code.hexdigest(), str(root), args.reference_version, contigs]
-    digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-    dest = root / run
     dest.mkdir(parents=True, exist_ok=True)
     with (dest / ".lock").open("a") as lock:
         try:

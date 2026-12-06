@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,38 @@ REQUIRED_PATHS = (
 )
 
 
+def scientific_config_hash(cfg: dict[str, Any]) -> str:
+    """Hash only settings that affect scientific outputs or stage validity.
+
+    Runtime resource budgets, tool executable paths, retry flags and intermediate
+    retention settings are intentionally excluded so interrupted runs can adjust
+    operational limits and resume without invalidating completed stages.
+    """
+    inp = cfg.get("input") if isinstance(cfg.get("input"), dict) else {}
+    sharding = cfg.get("sharding") if isinstance(cfg.get("sharding"), dict) else {}
+    workflow = cfg.get("workflow") if isinstance(cfg.get("workflow"), dict) else {}
+    scientific = {
+        "input": {
+            "index_suffix": str(inp.get("index_suffix", ".tbi")),
+            "expected_ploidy": int(inp.get("expected_ploidy", 2)),
+        },
+        "sharding": {
+            "window_size_bp": sharding.get("window_size_bp"),
+        },
+        "validation": cfg.get("validation"),
+        "workflow": {
+            "include_non_variant_sites": bool(
+                workflow.get("include_non_variant_sites", False)
+            ),
+        },
+        "site_filters": cfg.get("site_filters"),
+        "genotype_filters": cfg.get("genotype_filters"),
+        "analysis_profiles": cfg.get("analysis_profiles"),
+    }
+    encoded = json.dumps(scientific, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def load_config(path: Path) -> tuple[dict[str, Any], str]:
     if not path.is_file():
         raise ConfigError(f"Config file does not exist: {path}")
@@ -35,7 +68,11 @@ def load_config(path: Path) -> tuple[dict[str, Any], str]:
         raise ConfigError(f"Invalid YAML in {path}: {exc}") from exc
     if not isinstance(cfg, dict):
         raise ConfigError("Config.yml must contain a YAML mapping at its root")
-    return cfg, hashlib.sha256(raw).hexdigest()
+    try:
+        digest = scientific_config_hash(cfg)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"Invalid configuration values in {path}: {exc}") from exc
+    return cfg, digest
 
 
 def validate_config(cfg: dict[str, Any]) -> None:
@@ -67,6 +104,15 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ConfigError("input.chromosomes must be a non-empty unique list")
     if int(cfg["input"].get("expected_sample_count", 0)) < 1:
         raise ConfigError("input.expected_sample_count must be positive")
+
+    resources = cfg["resources"]
+    for key in (
+        "minimum_free_gib",
+        "minimum_free_fraction_of_input",
+        "abort_below_free_gib_during_run",
+    ):
+        if float(resources.get(key, 0)) < 0:
+            raise ConfigError(f"resources.{key} must be non-negative")
 
     sharding = cfg["sharding"]
     if int(sharding.get("window_size_bp", 0)) < 1000000:

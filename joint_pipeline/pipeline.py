@@ -669,8 +669,8 @@ def site_filter_expression(cfg: dict[str, Any]) -> str:
         ),
     ]
     return (
-        '(TYPE="snp" && (' + " || ".join(snp_parts) + ")) || "
-        '(TYPE="indel" && (' + " || ".join(indel_parts) + "))"
+        '((TYPE~"snp") && (' + " || ".join(snp_parts) + ")) || "
+        '((TYPE~"indel") && (' + " || ".join(indel_parts) + "))"
     )
 
 
@@ -682,7 +682,6 @@ def index_vcf(ctx: Context, path: Path) -> None:
 
 def filter_outputs(ctx: Context, _: list[str]) -> None:
     ctx.require_done("gather")
-    require_working_space(ctx, "VCF normalization/filtering")
     raw = ctx.vcf_dir / f"{ctx.run_id}.raw.vcf.gz"
     normalized = ctx.vcf_dir / f"{ctx.run_id}.normalized.vcf.gz"
     hardfiltered = (
@@ -709,19 +708,22 @@ def filter_outputs(ctx: Context, _: list[str]) -> None:
     if ctx.is_done("filter", expected):
         ctx.runner.log("SKIP filter")
         return
+    require_working_space(ctx, "VCF normalization/filtering")
 
     if normalized.exists():
         ctx.runner.log(f"REUSE {normalized}")
     else:
         norm_tmp = partial_vcf(normalized)
+        # Left-align and normalize alleles against the reference WITHOUT '-m -any'.
+        # Splitting multiallelic or spanning-deletion ('*') sites with '-m -any'
+        # recodes deleted ('2/2') or alternate-allele genotypes as '0/0' (hom-ref)
+        # and lets split multiallelic coordinates pass '-m2 -M2 -v snps'.
         ctx.runner.run(
             [
                 ctx.tools["bcftools"],
                 "norm",
                 "-f",
                 ctx.reference,
-                "-m",
-                "-any",
                 "-Oz",
                 "-o",
                 norm_tmp,
@@ -798,7 +800,7 @@ def filter_outputs(ctx: Context, _: list[str]) -> None:
             "-t MAF,F_MISSING"
         )
         expression = (
-            f"INFO/MAF>={maf} && INFO/F_MISSING<={missing}"
+            f'ALT!="*" && INFO/MAF>={maf} && INFO/F_MISSING<={missing}'
         )
         view = (
             f"{shlex.quote(str(ctx.tools['bcftools']))} view "
