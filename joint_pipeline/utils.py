@@ -158,7 +158,12 @@ def move_vcf_bundle(temporary: Path, final: Path, create_md5: bool) -> None:
 
 
 def backup_existing(path: Path) -> Path:
-    backup = path.with_name(path.name + f".backup_{timestamp()}")
+    base = f"{path.name}.backup_{timestamp()}"
+    backup = path.with_name(base)
+    counter = 1
+    while backup.exists():
+        backup = path.with_name(f"{base}_{counter}")
+        counter += 1
     path.replace(backup)
     return backup
 

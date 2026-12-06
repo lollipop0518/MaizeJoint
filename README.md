@@ -96,7 +96,7 @@ The full workflow runs reference preparation, preflight, validation, shard prepa
 
 Repeat the same command to resume completed stages. A run lock prevents simultaneous writers to one run. Changed workflow code, input file metadata, assembly label, targets or analysis configuration require a new `--run-id`, whereas operational settings (resource budgets, disk thresholds, tool paths and intermediate retention) can be adjusted on resume. Resuming a run past preflight checks the runtime disk floor (`abort_below_free_gib_during_run`) rather than the initial startup reserve. Use `--force` to archive conflicting incomplete outputs when requested by a stage.
 
-The default panels keep strictly biallelic PASS SNPs (excluding multiallelic loci and spanning-deletion `*` sites) after masking genotypes with GQ below 20 or DP below 3. The GWAS profile requires MAF ≥ 0.05 and missing fraction ≤ 0.08. The LD profile uses MAF ≥ 0.01 and missing fraction ≤ 0.20. Review `Config.yml` for site-level thresholds and retention settings.
+The default panels keep strictly biallelic PASS SNPs (excluding multiallelic loci and spanning-deletion `*` sites) after masking genotypes with missing or low quality (`GQ < 20` or `DP < 3`). The GWAS profile requires MAF ≥ 0.05 and missing fraction ≤ 0.08. The LD profile uses MAF ≥ 0.01 and missing fraction ≤ 0.20. Profile `variant_type` and `biallelic_only` settings in `Config.yml` control variant class selection and output naming. Review `Config.yml` for site-level thresholds and retention settings.
 
 ## Tests and license
 

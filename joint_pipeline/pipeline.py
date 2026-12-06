@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import path_value
+from .config import normalize_variant_type, path_value
 from .utils import (
     CommandRunner,
     atomic_write_text,
@@ -24,6 +24,7 @@ from .utils import (
     chromosome_label,
     ensure_executable,
     human_gib,
+    md5_file,
     move_vcf_bundle,
     natural_key,
     partial_vcf,
@@ -680,6 +681,50 @@ def index_vcf(ctx: Context, path: Path) -> None:
     )
 
 
+def profile_output_path(
+    ctx: Context, name: str, profile: dict[str, Any]
+) -> Path:
+    variant_type = normalize_variant_type(profile.get("variant_type", "snps"))
+    biallelic_only = bool(profile.get("biallelic_only", True))
+    vlabel = variant_type.replace(",", "_")
+    tag = f"biallelic_{vlabel}" if biallelic_only else vlabel
+    return ctx.vcf_dir / f"{ctx.run_id}.{name}.{tag}.vcf.gz"
+
+
+def _clean_partial_vcf(temporary: Path) -> None:
+    for candidate in (
+        temporary,
+        Path(str(temporary) + ".tbi"),
+        Path(str(temporary) + ".csi"),
+        Path(str(temporary) + ".md5"),
+    ):
+        remove_generated(candidate)
+
+
+def _ensure_vcf_sidecars(
+    ctx: Context, path: Path, *, create_md5: bool
+) -> None:
+    if ctx.runner.dry_run:
+        return
+    tbi = Path(str(path) + ".tbi")
+    if not tbi.is_file() or tbi.stat().st_mtime_ns < path.stat().st_mtime_ns:
+        index_vcf(ctx, path)
+    md5 = Path(str(path) + ".md5")
+    if create_md5 and (
+        not md5.is_file() or md5.stat().st_mtime_ns < path.stat().st_mtime_ns
+    ):
+        atomic_write_text(md5, md5_file(path) + "  " + path.name + "\n")
+
+
+def _finalize_vcf(
+    ctx: Context, temporary: Path, final: Path, *, create_md5: bool
+) -> None:
+    if ctx.runner.dry_run:
+        return
+    index_vcf(ctx, temporary)
+    move_vcf_bundle(temporary, final, create_md5)
+
+
 def filter_outputs(ctx: Context, _: list[str]) -> None:
     ctx.require_done("gather")
     raw = ctx.vcf_dir / f"{ctx.run_id}.raw.vcf.gz"
@@ -687,17 +732,15 @@ def filter_outputs(ctx: Context, _: list[str]) -> None:
     hardfiltered = (
         ctx.vcf_dir / f"{ctx.run_id}.hardfiltered.vcf.gz"
     )
+    masked = ctx.vcf_dir / f"{ctx.run_id}.masked.vcf.gz"
     profiles = {
         name: profile
         for name, profile in ctx.cfg["analysis_profiles"].items()
         if profile.get("enabled", True)
     }
     profile_outputs = {
-        name: (
-            ctx.vcf_dir
-            / f"{ctx.run_id}.{name}.biallelic_snps.vcf.gz"
-        )
-        for name in profiles
+        name: profile_output_path(ctx, name, profile)
+        for name, profile in profiles.items()
     }
     expected = [
         hardfiltered,
@@ -710,10 +753,27 @@ def filter_outputs(ctx: Context, _: list[str]) -> None:
         return
     require_working_space(ctx, "VCF normalization/filtering")
 
+    keep_normalized = bool(
+        ctx.cfg["workflow"].get("keep_normalized_vcf", True)
+    )
+    keep_masked = bool(
+        ctx.cfg["workflow"].get("keep_masked_vcf", False)
+    )
+    overwrite_existing = ctx.force or bool(
+        ctx.cfg["workflow"].get("overwrite", False)
+    )
+    if overwrite_existing:
+        for target in (normalized, hardfiltered, masked, *profile_outputs.values()):
+            ctx.prepare_output(target)
+
     if normalized.exists():
         ctx.runner.log(f"REUSE {normalized}")
+        _ensure_vcf_sidecars(
+            ctx, normalized, create_md5=ctx.create_md5 and keep_normalized
+        )
     else:
         norm_tmp = partial_vcf(normalized)
+        _clean_partial_vcf(norm_tmp)
         # Left-align and normalize alleles against the reference WITHOUT '-m -any'.
         # Splitting multiallelic or spanning-deletion ('*') sites with '-m -any'
         # recodes deleted ('2/2') or alternate-allele genotypes as '0/0' (hom-ref)
@@ -730,14 +790,19 @@ def filter_outputs(ctx: Context, _: list[str]) -> None:
                 raw,
             ]
         )
-        if not ctx.runner.dry_run:
-            norm_tmp.replace(normalized)
-    index_vcf(ctx, normalized)
+        _finalize_vcf(
+            ctx,
+            norm_tmp,
+            normalized,
+            create_md5=ctx.create_md5 and keep_normalized,
+        )
 
     if hardfiltered.exists():
         ctx.runner.log(f"REUSE {hardfiltered}")
+        _ensure_vcf_sidecars(ctx, hardfiltered, create_md5=ctx.create_md5)
     else:
         hard_tmp = partial_vcf(hardfiltered)
+        _clean_partial_vcf(hard_tmp)
         if ctx.cfg["site_filters"].get("enabled", True):
             ctx.runner.run(
                 [
@@ -764,34 +829,80 @@ def filter_outputs(ctx: Context, _: list[str]) -> None:
                     normalized,
                 ]
             )
-        if not ctx.runner.dry_run:
-            hard_tmp.replace(hardfiltered)
-    index_vcf(ctx, hardfiltered)
+        _finalize_vcf(
+            ctx, hard_tmp, hardfiltered, create_md5=ctx.create_md5
+        )
 
     gq = int(ctx.cfg["genotype_filters"]["minimum_GQ"])
     dp = int(ctx.cfg["genotype_filters"]["minimum_DP"])
-    masked = ctx.vcf_dir / f"{ctx.run_id}.masked.vcf.gz"
-    masked_tmp = partial_vcf(masked)
-    bcftools = shlex.quote(str(ctx.tools["bcftools"]))
-    # 注意：绝不要把 GQ 与 DP 两个条件用 "||" 合并成一个表达式。
-    # bcftools 对含 FORMAT 字段、由 "||" 连接的表达式按“位点级：任一样本
-    # 命中即整位点命中”求值；364 个样本下每个位点必然命中，结果是全基因组
-    # 型被置为缺失（实测缺失率 100%，而单条件分别为 23.4% / 8.8%）。
-    # 因此拆成两次单条件 setGT 串联，表达 GQ<gq 或 DP<dp 的并集。
-    mask_command = (
-        f"{bcftools} +setGT {shlex.quote(str(hardfiltered))} -Ou -- "
-        f"-t q -n . -i {shlex.quote(f'FMT/GQ<{gq}')} "
-        f"| {bcftools} +setGT -Oz -o {shlex.quote(str(masked_tmp))} -- "
-        f"-t q -n . -i {shlex.quote(f'FMT/DP<{dp}')}"
+    need_masked = keep_masked or any(
+        not output.exists() for output in profile_outputs.values()
     )
-    ctx.runner.run_shell(mask_command)
-    if not ctx.runner.dry_run:
-        masked_tmp.replace(masked)
-    index_vcf(ctx, masked)
+    if need_masked:
+        if masked.exists():
+            ctx.runner.log(f"REUSE {masked}")
+            _ensure_vcf_sidecars(
+                ctx, masked, create_md5=ctx.create_md5 and keep_masked
+            )
+        else:
+            masked_tmp = partial_vcf(masked)
+            _clean_partial_vcf(masked_tmp)
+            # 注意：绝不要用双竖线 "||" 连接 FORMAT 字段条件（在 bcftools 中 "||" 为位点级或，
+            # 任一样本命中即整位点全部样本置为缺失）；单竖线 "|" 才是样本内逻辑或，可在单次
+            # +setGT 进程中同时掩码低质量与缺失型 GQ="." / DP="."，避免二次流式编解码。
+            mask_clauses: list[str] = []
+            if gq > 0:
+                mask_clauses.append(f'FMT/GQ<{gq} | FMT/GQ="."')
+            if dp > 0:
+                mask_clauses.append(f'FMT/DP<{dp} | FMT/DP="."')
+            if mask_clauses:
+                ctx.runner.run(
+                    [
+                        ctx.tools["bcftools"],
+                        "+setGT",
+                        hardfiltered,
+                        "-Oz",
+                        "-o",
+                        masked_tmp,
+                        "--",
+                        "-t",
+                        "q",
+                        "-n",
+                        ".",
+                        "-i",
+                        " | ".join(mask_clauses),
+                    ]
+                )
+            else:
+                ctx.runner.run(
+                    [
+                        ctx.tools["bcftools"],
+                        "view",
+                        "-Oz",
+                        "-o",
+                        masked_tmp,
+                        hardfiltered,
+                    ]
+                )
+            _finalize_vcf(
+                ctx,
+                masked_tmp,
+                masked,
+                create_md5=ctx.create_md5 and keep_masked,
+            )
 
     for name, profile in profiles.items():
         output = profile_outputs[name]
+        if output.exists():
+            ctx.runner.log(f"REUSE {output}")
+            _ensure_vcf_sidecars(ctx, output, create_md5=ctx.create_md5)
+            continue
         temporary = partial_vcf(output)
+        _clean_partial_vcf(temporary)
+        variant_type = normalize_variant_type(
+            profile.get("variant_type", "snps")
+        )
+        biallelic_only = bool(profile.get("biallelic_only", True))
         maf = float(profile["minimum_MAF"])
         missing = float(profile["maximum_missing_fraction"])
         fill = (
@@ -799,33 +910,42 @@ def filter_outputs(ctx: Context, _: list[str]) -> None:
             f"+fill-tags {shlex.quote(str(masked))} -Ou -- "
             "-t MAF,F_MISSING"
         )
-        expression = (
-            f'ALT!="*" && INFO/MAF>={maf} && INFO/F_MISSING<={missing}'
+        expr_parts: list[str] = []
+        if biallelic_only:
+            expr_parts.append('ALT!="*"')
+        expr_parts.extend(
+            [f"INFO/MAF>={maf}", f"INFO/F_MISSING<={missing}"]
         )
+        expression = " && ".join(expr_parts)
+        view_flags = ["-f PASS"]
+        if biallelic_only:
+            view_flags.append("-m2 -M2")
+        if variant_type != "all":
+            view_flags.append(f"-v {shlex.quote(variant_type)}")
         view = (
             f"{shlex.quote(str(ctx.tools['bcftools']))} view "
-            "-f PASS -m2 -M2 -v snps "
+            f"{' '.join(view_flags)} "
             f"-i {shlex.quote(expression)} -Oz "
             f"-o {shlex.quote(str(temporary))}"
         )
         ctx.runner.run_shell(f"{fill} | {view}")
-        if not ctx.runner.dry_run:
-            temporary.replace(output)
-        index_vcf(ctx, output)
+        _finalize_vcf(
+            ctx, temporary, output, create_md5=ctx.create_md5
+        )
 
     if not ctx.runner.dry_run:
-        if not ctx.cfg["workflow"].get(
-            "keep_normalized_vcf", True
-        ):
+        if not keep_normalized:
             for path in (
                 normalized,
                 Path(str(normalized) + ".tbi"),
+                Path(str(normalized) + ".md5"),
             ):
                 remove_generated(path)
-        if not ctx.cfg["workflow"].get("keep_masked_vcf", False):
+        if not keep_masked:
             for path in (
                 masked,
                 Path(str(masked) + ".tbi"),
+                Path(str(masked) + ".md5"),
             ):
                 remove_generated(path)
     ctx.mark_done("filter", expected)
@@ -843,8 +963,7 @@ def qc(ctx: Context, _: list[str]) -> None:
         ctx.vcf_dir / f"{ctx.run_id}.hardfiltered.vcf.gz",
     ]
     outputs.extend(
-        ctx.vcf_dir
-        / f"{ctx.run_id}.{name}.biallelic_snps.vcf.gz"
+        profile_output_path(ctx, name, profile)
         for name, profile in ctx.cfg["analysis_profiles"].items()
         if profile.get("enabled", True)
     )

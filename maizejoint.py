@@ -51,6 +51,9 @@ def compute_run_identity(settings_hash, signature, root, reference_version, cont
 
 def execute(args):
     cfg, settings_hash = load_config(args.config)
+    for section in ("project", "paths", "input", "resources", "sharding"):
+        if not isinstance(cfg.get(section), dict):
+            raise ConfigError(f"Missing or invalid section: {section}")
     fasta, folder, root = [p.expanduser().resolve() for p in (args.reference, args.gvcf_dir, args.output_dir)]
     run = args.run_id or f"MaizeJoint-{args.reference_version}"
     if not args.reference_version.strip() or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", run):
@@ -62,7 +65,13 @@ def execute(args):
     if run in ("work", "tmp"):
         raise ConfigError("Run ID conflicts with reserved output directory")
     cfg["project"].update(reference_version=args.reference_version, run_id=run)
-    matrix, contigs, count, size, signature = discover(folder, fasta, args.contigs or cfg["input"]["chromosomes"])
+    index_suffix = str(cfg.get("input", {}).get("index_suffix", ".tbi"))
+    matrix, contigs, count, size, signature = discover(
+        folder,
+        fasta,
+        args.contigs or cfg["input"]["chromosomes"],
+        index_suffix=index_suffix,
+    )
     if args.expected_samples is not None and args.expected_samples != len(matrix):
         raise ConfigError(f"Expected {args.expected_samples} samples, found {len(matrix)}")
     cfg["input"].update(expected_sample_count=len(matrix), chromosomes=contigs)
@@ -78,12 +87,36 @@ def execute(args):
     for sample in sorted(matrix)[:3]:
         print(f"  {sample} / {contigs[0]} <- {matrix[sample][contigs[0]].name}")
     heap, jobs = plan(cpus, available, args.memory_gib, args.jobs)
-    batch = min(len(matrix), 50, heap * 4)
-    cfg["resources"].update(genomicsdb_java_heap_gib=heap, genotype_java_heap_gib=heap, utility_java_heap_gib=heap,
-                            genomicsdb_reader_threads=1, genomicsdb_batch_size=batch, validation_workers=min(jobs, 4),
-                            qc_workers=min(jobs, 4), qc_threads=1)
-    cfg["sharding"].update(max_parallel_imports=jobs, max_parallel_genotypes=jobs, max_parallel_gathers=min(2, jobs))
-    print(f"Selected plan: {jobs} concurrent JVM(s), {heap} GiB heap each, import batch {batch}, 1 reader/JVM")
+    res = cfg["resources"]
+    shd = cfg["sharding"]
+    for key in ("genomicsdb_java_heap_gib", "genotype_java_heap_gib", "utility_java_heap_gib"):
+        res.setdefault(key, heap)
+        if args.memory_gib is not None:
+            res[key] = min(int(res[key]), heap)
+    eff_heap = int(res["genomicsdb_java_heap_gib"])
+    default_batch = min(len(matrix), 50, eff_heap * 4)
+    res.setdefault("genomicsdb_reader_threads", 1)
+    res.setdefault("genomicsdb_batch_size", default_batch)
+    res["genomicsdb_batch_size"] = min(len(matrix), int(res["genomicsdb_batch_size"]))
+    shd.setdefault("max_parallel_imports", jobs)
+    shd.setdefault("max_parallel_genotypes", jobs)
+    shd.setdefault("max_parallel_gathers", min(2, jobs))
+    res.setdefault("validation_workers", min(jobs, 4))
+    res.setdefault("qc_workers", min(jobs, 4))
+    if args.jobs is not None:
+        for key in ("max_parallel_imports", "max_parallel_genotypes", "max_parallel_gathers"):
+            shd[key] = min(int(shd[key]), args.jobs)
+        for key in ("validation_workers", "qc_workers"):
+            res[key] = min(int(res[key]), args.jobs)
+    qc_workers = max(1, int(res["qc_workers"]))
+    res.setdefault("qc_threads", max(1, min(4, cpus // qc_workers)))
+    eff_jobs = int(shd["max_parallel_imports"])
+    eff_batch = int(res["genomicsdb_batch_size"])
+    eff_readers = int(res["genomicsdb_reader_threads"])
+    print(
+        f"Selected plan: {eff_jobs} concurrent JVM(s), {eff_heap} GiB heap each, "
+        f"import batch {eff_batch}, {eff_readers} reader/JVM"
+    )
     print(f"Stage: {args.stage}; chromosomes: {', '.join(selected)}; shards: {args.shards or 'all'}")
     problems = []
     for tool in ("gatk", "bcftools", "samtools", "bgzip", "tabix"):
@@ -132,7 +165,10 @@ def execute(args):
         atomic_write_text(stamp, digest)
         runner = CommandRunner(dest / "logs" / f"{args.stage}_{timestamp()}.log")
         ctx = Context(cfg, digest, args.config, runner, matrix, force=args.force)
-        runner.log(f"Resources: {jobs} JVM(s), {heap} GiB heap each, batch {batch}")
+        runner.log(
+            f"Resources: {eff_jobs} JVM(s), {eff_heap} GiB heap each, "
+            f"batch {eff_batch}, qc {qc_workers}x{int(res['qc_threads'])}"
+        )
         ctx.selected_shards = args.shards
         run_stages(ctx, args.stage, selected)
 

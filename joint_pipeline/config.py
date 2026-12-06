@@ -2,14 +2,29 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+VALID_VARIANT_TYPES = frozenset({"snps", "indels", "mnps", "other"})
+
 
 class ConfigError(ValueError):
     pass
+
+
+def normalize_variant_type(value: Any) -> str:
+    raw = str("snps" if value is None else value).strip().lower()
+    if raw == "all":
+        return "all"
+    tokens = [part.strip() for part in raw.split(",") if part.strip()]
+    if not tokens or any(token not in VALID_VARIANT_TYPES for token in tokens):
+        raise ConfigError(
+            f"Invalid variant_type {value!r}; expected 'all' or comma-separated {sorted(VALID_VARIANT_TYPES)}"
+        )
+    return ",".join(dict.fromkeys(tokens))
 
 
 REQUIRED_PATHS = (
@@ -104,6 +119,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ConfigError("input.chromosomes must be a non-empty unique list")
     if int(cfg["input"].get("expected_sample_count", 0)) < 1:
         raise ConfigError("input.expected_sample_count must be positive")
+    index_suffix = str(cfg["input"].get("index_suffix", ".tbi"))
+    if index_suffix not in {".tbi", ".csi"}:
+        raise ConfigError("input.index_suffix must be '.tbi' or '.csi'")
 
     resources = cfg["resources"]
     for key in (
@@ -113,6 +131,19 @@ def validate_config(cfg: dict[str, Any]) -> None:
     ):
         if float(resources.get(key, 0)) < 0:
             raise ConfigError(f"resources.{key} must be non-negative")
+    for key in (
+        "max_open_files",
+        "genomicsdb_java_heap_gib",
+        "genotype_java_heap_gib",
+        "utility_java_heap_gib",
+        "genomicsdb_reader_threads",
+        "genomicsdb_batch_size",
+        "validation_workers",
+        "qc_workers",
+        "qc_threads",
+    ):
+        if key in resources and int(resources[key]) < 1:
+            raise ConfigError(f"resources.{key} must be positive")
 
     sharding = cfg["sharding"]
     if int(sharding.get("window_size_bp", 0)) < 1000000:
@@ -125,12 +156,22 @@ def validate_config(cfg: dict[str, Any]) -> None:
         if int(sharding.get(key, 0)) < 1:
             raise ConfigError(f"sharding.{key} must be positive")
 
+    genotype_filters = cfg["genotype_filters"]
+    for key in ("minimum_GQ", "minimum_DP"):
+        if int(genotype_filters.get(key, -1)) < 0:
+            raise ConfigError(f"genotype_filters.{key} must be non-negative")
+
     profiles = cfg["analysis_profiles"]
     if not profiles:
         raise ConfigError("At least one analysis profile is required")
     for name, profile in profiles.items():
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", str(name)):
+            raise ConfigError(f"Invalid analysis profile name: {name!r}")
         if not isinstance(profile, dict):
             raise ConfigError(f"analysis_profiles.{name} must be a mapping")
+        normalize_variant_type(profile.get("variant_type", "snps"))
+        if not isinstance(profile.get("biallelic_only", True), bool):
+            raise ConfigError(f"analysis_profiles.{name}.biallelic_only must be a boolean")
         maf = float(profile.get("minimum_MAF", -1))
         missing = float(profile.get("maximum_missing_fraction", -1))
         if not 0 <= maf <= 0.5:

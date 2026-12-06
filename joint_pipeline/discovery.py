@@ -35,7 +35,7 @@ def reference_lengths(fasta):
     return lengths
 
 
-def discover(folder, fasta, requested):
+def discover(folder, fasta, requested, index_suffix=".tbi"):
     lengths = reference_lengths(fasta)
     selected = []
     for name in requested:
@@ -62,9 +62,10 @@ def discover(folder, fasta, requested):
     for path in sorted(folder.rglob("*")):
         if not path.is_file() or not path.name.lower().endswith(SUFFIXES):
             continue
-        index = Path(str(path) + ".tbi")
+        index = Path(str(path) + str(index_suffix))
         if not index.is_file() or index.stat().st_mtime_ns < path.stat().st_mtime_ns:
-            raise ConfigError(f"Missing or stale tabix index: {index}")
+            kind = "tabix index" if index_suffix == ".tbi" else f"index ({index_suffix})"
+            raise ConfigError(f"Missing or stale {kind}: {index}")
         with pysam.TabixFile(str(path), index=str(index)) as indexed:
             headers = list(indexed.header)
             columns = headers[-1].split("\t") if headers else []

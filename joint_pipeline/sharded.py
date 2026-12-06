@@ -88,10 +88,15 @@ def load_shards(
 
 
 def _archive_incomplete(ctx, paths: Iterable[Path]) -> None:
+    allow_archive = (
+        ctx.force
+        or bool(ctx.cfg["workflow"].get("overwrite", False))
+        or bool(ctx.cfg["sharding"].get("archive_incomplete_on_retry", True))
+    )
     for path in paths:
         if not path.exists():
             continue
-        if not ctx.cfg["sharding"].get("archive_incomplete_on_retry", True):
+        if not allow_archive:
             raise RuntimeError(f"Incomplete output exists: {path}; rerun with --force")
         backup = backup_existing(path)
         ctx.runner.log(f"ARCHIVE incomplete {path} -> {backup}")
